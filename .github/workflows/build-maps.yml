@@ -17,7 +17,7 @@ on:
       sdk_repo:
         description: "OrganicMaps SDK repository (owner/repo) for data/ and maps_generator scripts"
         required: true
-        default: "YOUR_GITHUB_USER/DeliveryRouteNavigator-SDK"
+        default: "KnollFrank/DeliveryRouteNavigator-SDK"
       sdk_ref:
         description: "Branch, tag, or commit in the SDK repository"
         required: true
@@ -37,7 +37,7 @@ jobs:
     env:
       PLANET_URL: ${{ inputs.planet_url || 'https://download.geofabrik.de/europe/germany/baden-wuerttemberg-latest.osm.pbf' }}
       COUNTRIES: ${{ inputs.countries || 'Germany_Baden-Wurttemberg_*' }}
-      SDK_REPO: ${{ inputs.sdk_repo || 'YOUR_GITHUB_USER/DeliveryRouteNavigator-SDK' }}
+      SDK_REPO: ${{ inputs.sdk_repo || 'KnollFrank/DeliveryRouteNavigator-SDK' }}
       SDK_REF: ${{ inputs.sdk_ref || 'feature/sdk-extensions' }}
       KEEP_RELEASES: ${{ inputs.keep_releases || '2' }}
     steps:

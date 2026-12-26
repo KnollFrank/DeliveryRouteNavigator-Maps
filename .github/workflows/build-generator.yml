@@ -6,7 +6,7 @@ on:
       sdk_repo:
         description: "OrganicMaps SDK repository (owner/repo)"
         required: true
-        default: "YOUR_GITHUB_USER/DeliveryRouteNavigator-SDK"
+        default: "KnollFrank/DeliveryRouteNavigator-SDK"
       sdk_ref:
         description: "Branch, tag, or commit in the SDK repository"
         required: true
