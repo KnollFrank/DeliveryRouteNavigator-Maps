@@ -1,0 +1,92 @@
+name: Build generator_tool binary
+
+on:
+  workflow_dispatch:
+    inputs:
+      sdk_repo:
+        description: "OrganicMaps SDK repository (owner/repo)"
+        required: true
+        default: "YOUR_GITHUB_USER/DeliveryRouteNavigator-SDK"
+      sdk_ref:
+        description: "Branch, tag, or commit in the SDK repository"
+        required: true
+        default: "feature/sdk-extensions"
+
+permissions:
+  contents: write
+
+jobs:
+  build-generator:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 120
+    steps:
+      - name: Free disk space on runner
+        run: |
+          sudo rm -rf /usr/share/dotnet /usr/local/lib/android /opt/ghc /opt/hostedtoolcache/CodeQL
+          df -h
+
+      - name: Install build dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            build-essential ca-certificates clang cmake git ninja-build python3 zlib1g-dev
+
+      - name: Checkout OrganicMaps SDK
+        uses: actions/checkout@v4
+        with:
+          repository: ${{ inputs.sdk_repo }}
+          ref: ${{ inputs.sdk_ref }}
+          path: sdk
+          submodules: recursive
+          fetch-depth: 1
+          # If your SDK repo is private, create a fine-grained PAT (Contents: Read)
+          # and store it as repository secret SDK_READ_TOKEN.
+          token: ${{ secrets.SDK_READ_TOKEN || github.token }}
+
+      - name: Configure and build generator_tool (headless)
+        env:
+          CC: clang
+          CXX: clang++
+        run: |
+          cmake -S sdk -B build-release -G Ninja \
+            -DCMAKE_BUILD_TYPE=Release \
+            -DSKIP_QT_GUI=ON \
+            -DBUILD_TESTING=OFF \
+            -DBUILD_DEV_SANDBOX=OFF \
+            -DUSE_CCACHE=OFF
+          cmake --build build-release --parallel "$(nproc)" \
+            --target generator_tool world_roads_builder_tool mwm_diff_tool
+
+      - name: Build osmctools (osmconvert, osmfilter, osmupdate)
+        run: |
+          mkdir -p osmctools
+          cc -O3 sdk/tools/osmctools/osmconvert.c -lz -o osmctools/osmconvert
+          cc -O3 sdk/tools/osmctools/osmfilter.c -o osmctools/osmfilter
+          cc -O3 sdk/tools/osmctools/osmupdate.c -o osmctools/osmupdate
+
+      - name: Package generator tools
+        run: |
+          mkdir -p dist/bin dist/osmctools
+          cp build-release/generator_tool dist/bin/
+          cp build-release/world_roads_builder_tool dist/bin/
+          cp build-release/mwm_diff_tool dist/bin/
+          cp osmctools/osmconvert osmctools/osmfilter osmctools/osmupdate dist/osmctools/
+          strip dist/bin/* dist/osmctools/* || true
+          tar -czf generator-tools-linux-x86_64.tar.gz -C dist .
+          ls -lh generator-tools-linux-x86_64.tar.gz
+
+      - name: Publish generator-tool release
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          TAG="generator-tool"
+          NOTES="Headless OrganicMaps generator_tool built from ${{ inputs.sdk_repo }}@${{ inputs.sdk_ref }}."
+          if gh release view "$TAG" >/dev/null 2>&1; then
+            gh release upload "$TAG" generator-tools-linux-x86_64.tar.gz --clobber
+            gh release edit "$TAG" --notes "$NOTES"
+          else
+            gh release create "$TAG" generator-tools-linux-x86_64.tar.gz \
+              --title "OrganicMaps generator_tool (Linux x86_64)" \
+              --notes "$NOTES" \
+              --prerelease
+          fi

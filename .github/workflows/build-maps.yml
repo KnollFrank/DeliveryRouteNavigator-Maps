@@ -1,0 +1,183 @@
+name: Build and publish OrganicMaps MWM release
+
+on:
+  schedule:
+    # Run monthly on the 1st at 02:00 UTC
+    - cron: "0 2 1 * *"
+  workflow_dispatch:
+    inputs:
+      planet_url:
+        description: "Geofabrik .osm.pbf URL (start with baden-wuerttemberg to verify, then switch to dach-latest)"
+        required: true
+        default: "https://download.geofabrik.de/europe/germany/baden-wuerttemberg-latest.osm.pbf"
+      countries:
+        description: "Comma-separated OrganicMaps country patterns (e.g. Germany_Baden-Wurttemberg_* or Germany_*, Austria_*, Switzerland_*)"
+        required: true
+        default: "Germany_Baden-Wurttemberg_*"
+      sdk_repo:
+        description: "OrganicMaps SDK repository (owner/repo) for data/ and maps_generator scripts"
+        required: true
+        default: "YOUR_GITHUB_USER/DeliveryRouteNavigator-SDK"
+      sdk_ref:
+        description: "Branch, tag, or commit in the SDK repository"
+        required: true
+        default: "feature/sdk-extensions"
+      keep_releases:
+        description: "How many recent maps-* releases to keep on GitHub"
+        required: true
+        default: "2"
+
+permissions:
+  contents: write
+
+jobs:
+  build-maps:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 360
+    env:
+      PLANET_URL: ${{ inputs.planet_url || 'https://download.geofabrik.de/europe/germany/baden-wuerttemberg-latest.osm.pbf' }}
+      COUNTRIES: ${{ inputs.countries || 'Germany_Baden-Wurttemberg_*' }}
+      SDK_REPO: ${{ inputs.sdk_repo || 'YOUR_GITHUB_USER/DeliveryRouteNavigator-SDK' }}
+      SDK_REF: ${{ inputs.sdk_ref || 'feature/sdk-extensions' }}
+      KEEP_RELEASES: ${{ inputs.keep_releases || '2' }}
+    steps:
+      - name: Free disk space on runner
+        run: |
+          sudo rm -rf \
+            /usr/share/dotnet \
+            /usr/local/lib/android \
+            /opt/ghc \
+            /opt/hostedtoolcache/CodeQL \
+            /usr/local/share/boost \
+            /usr/local/.ghcup
+          df -h
+
+      - name: Checkout this maps repository (for publish_map_build.py)
+        uses: actions/checkout@v4
+        with:
+          path: maps-repo
+
+      - name: Sparse checkout SDK data/ and tools/python/
+        uses: actions/checkout@v4
+        with:
+          repository: ${{ env.SDK_REPO }}
+          ref: ${{ env.SDK_REF }}
+          path: sdk
+          fetch-depth: 1
+          sparse-checkout: |
+            data
+            tools/python
+          token: ${{ secrets.SDK_READ_TOKEN || github.token }}
+
+      - name: Download prebuilt generator_tool from release
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          mkdir -p generator-tools
+          gh release download generator-tool \
+            --pattern "generator-tools-linux-x86_64.tar.gz" \
+            --dir generator-tools
+          tar -xzf generator-tools/generator-tools-linux-x86_64.tar.gz -C generator-tools
+          chmod +x generator-tools/bin/* generator-tools/osmctools/*
+
+      - name: Set up Python & install maps_generator dependencies
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - run: |
+          python3 -m pip install --upgrade pip
+          python3 -m pip install -r sdk/tools/python/maps_generator/requirements.txt
+
+      - name: Configure map_generator.ini
+        run: |
+          cat <<EOF > sdk/tools/python/maps_generator/var/etc/map_generator.ini
+          [Developer]
+          OMIM_PATH: ${{ github.workspace }}/sdk
+          BUILD_PATH: ${{ github.workspace }}/generator-tools/bin
+
+          [Main]
+          DEBUG: 0
+          MAIN_OUT_PATH: ${{ github.workspace }}/maps_build
+
+          [Generator tool]
+          USER_RESOURCE_PATH: ${{ github.workspace }}/sdk/data
+          THREADS_COUNT_FEATURES_STAGE: 0
+
+          [Osm tools]
+          OSM_TOOLS_PATH: ${{ github.workspace }}/generator-tools/osmctools
+          OSM_TOOLS_SRC_PATH: ${{ github.workspace }}/sdk/tools/osmctools
+
+          [Logging]
+          LOG_FILE_PATH: ${{ github.workspace }}/maps_build/generation.log
+
+          [External]
+          PLANET_URL: ${PLANET_URL}
+          PLANET_MD5_URL: ${PLANET_URL}.md5
+          NEED_BUILD_WORLD_ROADS: false
+
+          [Stages]
+          NEED_PLANET_UPDATE: 0
+          DATA_ARCHIVE_DIR: ${{ github.workspace }}/sdk/data
+          DIFF_VERSION_DEPTH: 2
+
+          [Common]
+          THREADS_COUNT: 0
+
+          [Stats]
+          STATS_TYPES_CONFIG: ${{ github.workspace }}/sdk/tools/python/maps_generator/var/etc/stats_types_config.txt
+          EOF
+
+      - name: Generate MWM map files
+        working-directory: sdk/tools/python
+        run: |
+          python3 -m maps_generator \
+            --countries="${COUNTRIES}" \
+            --skip="Coastline"
+          df -h
+
+      - name: Stage GitHub Release assets (countries.json, available_maps.json, sanitized *.mwm)
+        id: stage
+        run: |
+          VERSION_DIR="$(find "${{ github.workspace }}/maps_build" -mindepth 2 -maxdepth 2 -type d -regex '.*/[0-9]{6}' | sort | tail -n 1)"
+          if [ -z "$VERSION_DIR" ]; then
+            echo "ERROR: Could not find generated 6-digit version directory in maps_build" >&2
+            exit 1
+          fi
+          VERSION="$(basename "$VERSION_DIR")"
+          echo "version=$VERSION" >> "$GITHUB_OUTPUT"
+
+          python3 maps-repo/publish_map_build.py "$VERSION_DIR" \
+            --sdk-countries "${{ github.workspace }}/sdk/data/countries.json" \
+            --github-release-dir "${{ github.workspace }}/release_assets" \
+            --skip-server \
+            --skip-app-countries
+
+          ls -lh "${{ github.workspace }}/release_assets"
+
+      - name: Create or update GitHub Release maps-<version>
+        env:
+          GH_TOKEN: ${{ github.token }}
+          VERSION: ${{ steps.stage.outputs.version }}
+        run: |
+          TAG="maps-${VERSION}"
+          NOTES="OrganicMaps MWM build ${VERSION} (${COUNTRIES}) from ${PLANET_URL}."
+          if gh release view "$TAG" >/dev/null 2>&1; then
+            gh release upload "$TAG" "${{ github.workspace }}/release_assets/"* --clobber
+            gh release edit "$TAG" --notes "$NOTES"
+          else
+            gh release create "$TAG" "${{ github.workspace }}/release_assets/"* \
+              --title "Maps ${VERSION}" \
+              --notes "$NOTES"
+          fi
+
+      - name: Prune older maps-* releases
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          KEEP="${KEEP_RELEASES}"
+          OLD_TAGS="$(gh release list --limit 100 --json tagName,createdAt --jq \
+            '[.[] | select(.tagName | startswith("maps-"))] | sort_by(.createdAt) | reverse | .['"$KEEP"':] | .[].tagName')"
+          for tag in $OLD_TAGS; do
+            echo "Deleting old release $tag"
+            gh release delete "$tag" --yes --cleanup-tag
+          done
