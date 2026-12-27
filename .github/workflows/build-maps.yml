@@ -97,6 +97,30 @@ jobs:
           python3 -m pip install --upgrade pip
           python3 -m pip install -r sdk/tools/python/maps_generator/requirements.txt
 
+      - name: Download & convert planet PBF via curl (IPv4 + retries)
+        run: |
+          mkdir -p downloads
+          curl -4 --fail --location --retry 5 --retry-delay 10 --retry-all-errors --continue-at - \
+            -o downloads/planet.osm.pbf "${PLANET_URL}"
+          curl -4 --fail --location --retry 5 --retry-delay 10 --retry-all-errors \
+            -o downloads/planet.osm.pbf.md5 "${PLANET_URL}.md5"
+
+          EXPECTED_MD5="$(awk '{print $1}' downloads/planet.osm.pbf.md5)"
+          ACTUAL_MD5="$(md5sum downloads/planet.osm.pbf | awk '{print $1}')"
+          if [ "$EXPECTED_MD5" != "$ACTUAL_MD5" ]; then
+            echo "ERROR: MD5 mismatch for planet.osm.pbf (expected $EXPECTED_MD5, got $ACTUAL_MD5)" >&2
+            exit 1
+          fi
+
+          ./generator-tools/osmctools/osmconvert \
+            downloads/planet.osm.pbf \
+            --drop-author \
+            --drop-version \
+            --out-o5m \
+            -o=downloads/planet.o5m
+          rm -f downloads/planet.osm.pbf downloads/planet.osm.pbf.md5
+          ls -lh downloads/planet.o5m
+
       - name: Configure map_generator.ini
         run: |
           cat <<EOF > sdk/tools/python/maps_generator/var/etc/map_generator.ini
@@ -121,8 +145,7 @@ jobs:
           LOG_FILE_PATH: ${{ github.workspace }}/maps_build/generation.log
 
           [External]
-          PLANET_URL: ${PLANET_URL}
-          PLANET_MD5_URL: ${PLANET_URL}.md5
+          PLANET_URL: file://${{ github.workspace }}/downloads/planet.o5m
           NEED_BUILD_WORLD_ROADS: false
 
           [Stages]
@@ -194,6 +217,7 @@ jobs:
               build_dir / "logs",
               build_dir / "lock.lock",
               workspace / "maps_cache",
+              workspace / "downloads",
           ]:
               if target.is_symlink() or target.is_file():
                   target.unlink()
