@@ -30,17 +30,25 @@ on:
 permissions:
   contents: write
 
+env:
+  GH_REPO: ${{ github.repository }}
+  PLANET_URL: ${{ inputs.planet_url || 'https://download.geofabrik.de/europe/germany/baden-wuerttemberg-latest.osm.pbf' }}
+  COUNTRIES: ${{ inputs.countries || 'Germany_Baden-Wurttemberg_*' }}
+  SDK_REPO: ${{ inputs.sdk_repo || 'KnollFrank/DeliveryRouteNavigator-SDK' }}
+  SDK_REF: ${{ inputs.sdk_ref || 'feature/sdk-extensions' }}
+  KEEP_RELEASES: ${{ inputs.keep_releases || '2' }}
+
 jobs:
-  build-maps:
+  # Stage 1: Download the shared planet PBF once, run Preprocess + Features for ALL
+  # target regions together so cross_mwm border transitions are 100% consistent across
+  # neighboring MWMs, then upload the compact intermediate data for parallel MWM builds.
+  prepare-features:
     runs-on: ubuntu-24.04
     timeout-minutes: 360
-    env:
-      GH_REPO: ${{ github.repository }}
-      PLANET_URL: ${{ inputs.planet_url || 'https://download.geofabrik.de/europe/germany/baden-wuerttemberg-latest.osm.pbf' }}
-      COUNTRIES: ${{ inputs.countries || 'Germany_Baden-Wurttemberg_*' }}
-      SDK_REPO: ${{ inputs.sdk_repo || 'KnollFrank/DeliveryRouteNavigator-SDK' }}
-      SDK_REF: ${{ inputs.sdk_ref || 'feature/sdk-extensions' }}
-      KEEP_RELEASES: ${{ inputs.keep_releases || '2' }}
+    outputs:
+      build_name: ${{ steps.discover.outputs.build_name }}
+      version: ${{ steps.discover.outputs.version }}
+      countries_json: ${{ steps.discover.outputs.countries_json }}
     steps:
       - name: Free disk space on runner
         run: |
@@ -52,11 +60,6 @@ jobs:
             /usr/local/share/boost \
             /usr/local/.ghcup
           df -h
-
-      - name: Checkout this maps repository (for publish_map_build.py)
-        uses: actions/checkout@v4
-        with:
-          path: maps-repo
 
       - name: Sparse checkout SDK data/ and tools/python/
         uses: actions/checkout@v4
@@ -104,6 +107,7 @@ jobs:
           [Main]
           DEBUG: 0
           MAIN_OUT_PATH: ${{ github.workspace }}/maps_build
+          CACHE_PATH: ${{ github.workspace }}/maps_cache
 
           [Generator tool]
           USER_RESOURCE_PATH: ${{ github.workspace }}/sdk/data
@@ -133,24 +137,305 @@ jobs:
           STATS_TYPES_CONFIG: ${{ github.workspace }}/sdk/tools/python/maps_generator/var/etc/stats_types_config.txt
           EOF
 
-      - name: Generate MWM map files
+      - name: Run Download, Preprocess, and Features stages
         working-directory: sdk/tools/python
         run: |
           python3 -m maps_generator \
             --countries="${COUNTRIES}" \
-            --skip="Coastline"
+            --skip="Coastline,Mwm,CountriesTxt,Statistics,Cleanup"
           df -h
 
-      - name: Stage GitHub Release assets (countries.json, available_maps.json, sanitized *.mwm)
-        id: stage
+      - name: Print maps_generator logs on failure
+        if: failure()
         run: |
-          VERSION_DIR="$(find "${{ github.workspace }}/maps_build" -mindepth 2 -maxdepth 2 -type d -regex '.*/[0-9]{6}' | sort | tail -n 1)"
-          if [ -z "$VERSION_DIR" ]; then
-            echo "ERROR: Could not find generated 6-digit version directory in maps_build" >&2
-            exit 1
-          fi
-          VERSION="$(basename "$VERSION_DIR")"
-          echo "version=$VERSION" >> "$GITHUB_OUTPUT"
+          for log in "${{ github.workspace }}"/maps_build/*/logs/*.log; do
+            [ -f "$log" ] || continue
+            echo "===== TAIL OF $log ====="
+            tail -n 200 "$log"
+          done
+
+      - name: Discover generated regions & strip unneeded caches before upload
+        id: discover
+        run: |
+          python3 - <<'PY'
+          import datetime
+          import json
+          import os
+          import shutil
+          import sys
+          from pathlib import Path
+
+          workspace = Path(os.environ["GITHUB_WORKSPACE"])
+          maps_build = workspace / "maps_build"
+          build_dirs = sorted(p for p in maps_build.iterdir() if p.is_dir())
+          if not build_dirs:
+              sys.exit(f"ERROR: No build directory found in {maps_build}")
+          build_dir = build_dirs[-1]
+          build_name = build_dir.name
+
+          date_part = build_name.split("-", maxsplit=1)[0]
+          version = datetime.datetime.strptime(date_part, "%Y_%m_%d__%H_%M_%S").strftime("%y%m%d")
+
+          tmp_dir = build_dir / "intermediate_data" / "tmp"
+          countries = sorted(
+              p.name[:-len(".mwm.tmp")]
+              for p in tmp_dir.glob("*.mwm.tmp")
+              if p.is_file()
+          )
+          if not countries:
+              sys.exit(f"ERROR: No .mwm.tmp files found in {tmp_dir}")
+
+          # Remove large files not needed by StageMwm and symlinks recreated by Env.setup_borders()
+          for target in [
+              build_dir / "planet.o5m",
+              build_dir / "planet.o5m.md5",
+              build_dir / "intermediate_data" / "borders",
+              build_dir / "draft",
+              build_dir / "logs",
+              build_dir / "lock.lock",
+              workspace / "maps_cache",
+          ]:
+              if target.is_symlink() or target.is_file():
+                  target.unlink()
+              elif target.is_dir():
+                  shutil.rmtree(target)
+
+          print(f"Build name: {build_name}")
+          print(f"Version:    {version}")
+          print(f"Regions ({len(countries)}): {countries}")
+
+          with open(os.environ["GITHUB_OUTPUT"], "a", encoding="utf-8") as out:
+              out.write(f"build_name={build_name}\n")
+              out.write(f"version={version}\n")
+              out.write(f"countries_json={json.dumps(countries)}\n")
+          PY
+          du -sh "${{ github.workspace }}/maps_build/${{ steps.discover.outputs.build_name }}"
+
+      - name: Upload intermediate feature data for parallel MWM jobs
+        uses: actions/upload-artifact@v4
+        with:
+          name: features-intermediate
+          path: maps_build/${{ steps.discover.outputs.build_name }}
+          retention-days: 1
+          compression-level: 1
+
+  # Stage 2: Build each region's MWM (Index + Routing + Cross-MWM) on its own dedicated
+  # runner in parallel — full 16 GB RAM, 4 vCPUs, and its own 6-hour timeout per region.
+  build-mwm:
+    needs: prepare-features
+    runs-on: ubuntu-24.04
+    timeout-minutes: 360
+    strategy:
+      fail-fast: false
+      matrix:
+        country: ${{ fromJSON(needs.prepare-features.outputs.countries_json) }}
+    env:
+      BUILD_NAME: ${{ needs.prepare-features.outputs.build_name }}
+      VERSION: ${{ needs.prepare-features.outputs.version }}
+      COUNTRY: ${{ matrix.country }}
+    steps:
+      - name: Free disk space on runner
+        run: |
+          sudo rm -rf \
+            /usr/share/dotnet \
+            /usr/local/lib/android \
+            /opt/ghc \
+            /opt/hostedtoolcache/CodeQL \
+            /usr/local/share/boost \
+            /usr/local/.ghcup
+          df -h
+
+      - name: Sparse checkout SDK data/ and tools/python/
+        uses: actions/checkout@v4
+        with:
+          repository: ${{ env.SDK_REPO }}
+          ref: ${{ env.SDK_REF }}
+          path: sdk
+          fetch-depth: 1
+          sparse-checkout: |
+            data
+            tools/python
+          token: ${{ secrets.SDK_READ_TOKEN || github.token }}
+
+      - name: Install runtime libraries for generator_tool (Qt6Core / Qt6Network)
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends libqt6core6t64 libqt6network6t64
+
+      - name: Download prebuilt generator_tool from release
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          mkdir -p generator-tools
+          gh release download generator-tool \
+            --pattern "generator-tools-linux-x86_64.tar.gz" \
+            --dir generator-tools
+          tar -xzf generator-tools/generator-tools-linux-x86_64.tar.gz -C generator-tools
+          chmod +x generator-tools/bin/* generator-tools/osmctools/*
+
+      - name: Set up Python & install maps_generator dependencies
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - run: |
+          python3 -m pip install --upgrade pip
+          python3 -m pip install -r sdk/tools/python/maps_generator/requirements.txt
+
+      - name: Download intermediate feature data
+        uses: actions/download-artifact@v4
+        with:
+          name: features-intermediate
+          path: maps_build/${{ needs.prepare-features.outputs.build_name }}
+
+      - name: Prune other regions' .mwm.tmp files and prepare artifact slug
+        id: meta
+        run: |
+          BUILD_DIR="${{ github.workspace }}/maps_build/${BUILD_NAME}"
+          rm -rf "${BUILD_DIR}/intermediate_data/borders" "${BUILD_DIR}/draft"
+          find "${BUILD_DIR}/intermediate_data/tmp" -maxdepth 1 -type f -name '*.mwm.tmp' \
+            ! -name "${COUNTRY}.mwm.tmp" -delete
+          SLUG="$(python3 -c 'import os, re; print(re.sub(r"[^A-Za-z0-9._-]+", "_", os.environ["COUNTRY"].replace(" ", ".")))')"
+          echo "slug=${SLUG}" >> "$GITHUB_OUTPUT"
+          df -h
+
+      - name: Configure map_generator.ini
+        run: |
+          cat <<EOF > sdk/tools/python/maps_generator/var/etc/map_generator.ini
+          [Developer]
+          OMIM_PATH: ${{ github.workspace }}/sdk
+          BUILD_PATH: ${{ github.workspace }}/generator-tools/bin
+
+          [Main]
+          DEBUG: 0
+          MAIN_OUT_PATH: ${{ github.workspace }}/maps_build
+
+          [Generator tool]
+          USER_RESOURCE_PATH: ${{ github.workspace }}/sdk/data
+          THREADS_COUNT_FEATURES_STAGE: 0
+
+          [Osm tools]
+          OSM_TOOLS_PATH: ${{ github.workspace }}/generator-tools/osmctools
+          OSM_TOOLS_SRC_PATH: ${{ github.workspace }}/sdk/tools/osmctools
+
+          [Logging]
+          LOG_FILE_PATH: ${{ github.workspace }}/maps_build/generation.log
+
+          [External]
+          PLANET_URL: ${PLANET_URL}
+          PLANET_MD5_URL: ${PLANET_URL}.md5
+          NEED_BUILD_WORLD_ROADS: false
+
+          [Stages]
+          NEED_PLANET_UPDATE: 0
+          DATA_ARCHIVE_DIR: ${{ github.workspace }}/sdk/data
+          DIFF_VERSION_DEPTH: 2
+
+          [Common]
+          THREADS_COUNT: 0
+
+          [Stats]
+          STATS_TYPES_CONFIG: ${{ github.workspace }}/sdk/tools/python/maps_generator/var/etc/stats_types_config.txt
+          EOF
+
+      - name: Generate MWM for ${{ matrix.country }}
+        working-directory: sdk/tools/python
+        run: |
+          printf '%s\n' "${COUNTRY}" > "${{ github.workspace }}/country.txt"
+          python3 -m maps_generator \
+            --continue="${BUILD_NAME}" \
+            --from_stage="Mwm" \
+            --countries="${{ github.workspace }}/country.txt" \
+            --skip="Coastline,DownloadAndConvertPlanet,UpdatePlanet,Preprocess,Features,CountriesTxt,Statistics,Cleanup"
+          ls -lh "${{ github.workspace }}/maps_build/${BUILD_NAME}/${VERSION}/${COUNTRY}.mwm"
+          df -h
+
+      - name: Print region logs on failure
+        if: failure()
+        run: |
+          for log in "${{ github.workspace }}/maps_build/${BUILD_NAME}/logs/"*.log; do
+            [ -f "$log" ] || continue
+            echo "===== TAIL OF $log ====="
+            tail -n 200 "$log"
+          done
+          dmesg -T 2>/dev/null | grep -iE 'oom|killed process' | tail -n 20 || true
+
+      - name: Upload generated MWM artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: mwm-${{ steps.meta.outputs.slug }}
+          path: maps_build/${{ needs.prepare-features.outputs.build_name }}/${{ needs.prepare-features.outputs.version }}/${{ matrix.country }}.mwm
+          retention-days: 1
+          compression-level: 1
+
+  # Stage 3: Collect all built MWMs, compute countries.json (sizes + BLAKE3 hashes)
+  # and available_maps.json, and publish a single unified GitHub Release.
+  publish:
+    needs: [prepare-features, build-mwm]
+    runs-on: ubuntu-24.04
+    timeout-minutes: 60
+    env:
+      VERSION: ${{ needs.prepare-features.outputs.version }}
+    steps:
+      - name: Checkout this maps repository (for publish_map_build.py)
+        uses: actions/checkout@v4
+        with:
+          path: maps-repo
+
+      - name: Sparse checkout SDK data/ and tools/python/
+        uses: actions/checkout@v4
+        with:
+          repository: ${{ env.SDK_REPO }}
+          ref: ${{ env.SDK_REF }}
+          path: sdk
+          fetch-depth: 1
+          sparse-checkout: |
+            data
+            tools/python
+          token: ${{ secrets.SDK_READ_TOKEN || github.token }}
+
+      - name: Set up Python & install post_generation dependencies (blake3)
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - run: |
+          python3 -m pip install --upgrade pip
+          python3 -m pip install -r sdk/tools/python/post_generation/requirements.txt
+
+      - name: Download all generated MWM files
+        uses: actions/download-artifact@v4
+        with:
+          pattern: mwm-*
+          path: assembled/${{ needs.prepare-features.outputs.version }}
+          merge-multiple: true
+
+      - name: Generate countries.json and stage GitHub Release assets
+        run: |
+          VERSION_DIR="${{ github.workspace }}/assembled/${VERSION}"
+          ls -lh "$VERSION_DIR"
+
+          PYTHONPATH="${{ github.workspace }}/sdk/tools/python" python3 - <<'PY'
+          import json
+          import os
+          from post_generation.hierarchy_to_countries import hierarchy_to_countries
+
+          workspace = os.environ["GITHUB_WORKSPACE"]
+          sdk_data = os.path.join(workspace, "sdk", "data")
+          version = os.environ["VERSION"]
+          version_dir = os.path.join(workspace, "assembled", version)
+
+          countries = hierarchy_to_countries(
+              os.path.join(sdk_data, "old_vs_new.csv"),
+              os.path.join(sdk_data, "borders_vs_osm.csv"),
+              os.path.join(sdk_data, "countries_synonyms.csv"),
+              os.path.join(sdk_data, "hierarchy.txt"),
+              version_dir,
+              version,
+          )
+          out_path = os.path.join(version_dir, "countries.json")
+          with open(out_path, "w", encoding="utf-8") as f:
+              json.dump(countries, f, ensure_ascii=False, indent=1)
+          print(f"Wrote {out_path}")
+          PY
 
           python3 maps-repo/publish_map_build.py "$VERSION_DIR" \
             --sdk-countries "${{ github.workspace }}/sdk/data/countries.json" \
@@ -163,7 +448,6 @@ jobs:
       - name: Create or update GitHub Release maps-<version>
         env:
           GH_TOKEN: ${{ github.token }}
-          VERSION: ${{ steps.stage.outputs.version }}
         run: |
           TAG="maps-${VERSION}"
           NOTES="OrganicMaps MWM build ${VERSION} (${COUNTRIES}) from ${PLANET_URL}."

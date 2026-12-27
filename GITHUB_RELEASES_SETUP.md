@@ -1,4 +1,4 @@
-# Kartenbau & Hosting über GitHub Actions + GitHub Releases (0 €)
+# Kartenbau & Hosting über GitHub Actions + GitHub Releases
 
 ## 1. Öffentliches Karten-Repository anlegen
 Lege auf GitHub ein **öffentliches** Repository an (z. B. `DeliveryRouteNavigator-Maps`).
