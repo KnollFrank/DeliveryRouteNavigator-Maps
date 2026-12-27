@@ -7,13 +7,13 @@ on:
   workflow_dispatch:
     inputs:
       planet_url:
-        description: "Geofabrik .osm.pbf URL (start with baden-wuerttemberg to verify, then switch to dach-latest)"
+        description: "Geofabrik .osm.pbf URL"
         required: true
-        default: "https://download.geofabrik.de/europe/germany/baden-wuerttemberg-latest.osm.pbf"
+        default: "https://download.geofabrik.de/europe/dach-latest.osm.pbf"
       countries:
         description: "Comma-separated OrganicMaps country patterns (e.g. Germany_Baden-Wurttemberg_* or Germany_*, Austria_*, Switzerland_*)"
         required: true
-        default: "Germany_Baden-Wurttemberg_*"
+        default: "Germany_*, Austria_*, Switzerland_*"
       sdk_repo:
         description: "OrganicMaps SDK repository (owner/repo) for data/ and maps_generator scripts"
         required: true
@@ -36,8 +36,8 @@ permissions:
 
 env:
   GH_REPO: ${{ github.repository }}
-  PLANET_URL: ${{ inputs.planet_url || 'https://download.geofabrik.de/europe/germany/baden-wuerttemberg-latest.osm.pbf' }}
-  COUNTRIES: ${{ inputs.countries || 'Germany_Baden-Wurttemberg_*' }}
+  PLANET_URL: ${{ inputs.planet_url || 'https://download.geofabrik.de/europe/dach-latest.osm.pbf' }}
+  COUNTRIES: ${{ inputs.countries || 'Germany_*, Austria_*, Switzerland_*' }}
   SDK_REPO: ${{ inputs.sdk_repo || 'KnollFrank/DeliveryRouteNavigator-SDK' }}
   SDK_REF: ${{ inputs.sdk_ref || 'feature/sdk-extensions' }}
   KEEP_RELEASES: ${{ inputs.keep_releases || '2' }}
@@ -168,6 +168,16 @@ jobs:
       - name: Run Download, Preprocess, and Features stages
         working-directory: sdk/tools/python
         run: |
+          (
+            while sleep 30; do
+              MEM="$(free -m | awk '/^Mem:/ {printf "RAM used=%dM avail=%dM", $3, $7}')"
+              DISK="$(df -h / | awk 'NR==2 {printf "Disk used=%s avail=%s (%s)", $3, $4, $5}')"
+              echo "[monitor $(date -u +%H:%M:%S)] ${MEM} | ${DISK}"
+            done
+          ) &
+          MON_PID=$!
+          trap 'pkill -P "${MON_PID}" 2>/dev/null || true; kill "${MON_PID}" 2>/dev/null || true' EXIT
+
           python3 -m maps_generator \
             --countries="${COUNTRIES}" \
             --skip="Coastline,Mwm,CountriesTxt,Statistics,Cleanup"
