@@ -69,6 +69,11 @@ jobs:
             tools/python
           token: ${{ secrets.SDK_READ_TOKEN || github.token }}
 
+      - name: Install runtime libraries for generator_tool (Qt6Core / Qt6Network)
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends libqt6core6t64 libqt6network6t64
+
       - name: Download prebuilt generator_tool from release
         env:
           GH_TOKEN: ${{ github.token }}
