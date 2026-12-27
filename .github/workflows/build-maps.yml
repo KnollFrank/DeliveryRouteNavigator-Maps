@@ -200,10 +200,12 @@ jobs:
           version = datetime.datetime.strptime(date_part, "%Y_%m_%d__%H_%M_%S").strftime("%y%m%d")
 
           tmp_dir = build_dir / "intermediate_data" / "tmp"
+          world_ids = {"World", "WorldCoasts"}
           countries = sorted(
-              p.name[:-len(".mwm.tmp")]
+              name
               for p in tmp_dir.glob("*.mwm.tmp")
               if p.is_file()
+              and (name := p.name[:-len(".mwm.tmp")]) not in world_ids
           )
           if not countries:
               sys.exit(f"ERROR: No .mwm.tmp files found in {tmp_dir}")
