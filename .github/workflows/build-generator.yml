@@ -79,6 +79,7 @@ jobs:
       - name: Publish generator-tool release
         env:
           GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
         run: |
           TAG="generator-tool"
           NOTES="Headless OrganicMaps generator_tool built from ${{ inputs.sdk_repo }}@${{ inputs.sdk_ref }}."
@@ -87,6 +88,7 @@ jobs:
             gh release edit "$TAG" --notes "$NOTES"
           else
             gh release create "$TAG" generator-tools-linux-x86_64.tar.gz \
+              --target "${{ github.sha }}" \
               --title "OrganicMaps generator_tool (Linux x86_64)" \
               --notes "$NOTES" \
               --prerelease
