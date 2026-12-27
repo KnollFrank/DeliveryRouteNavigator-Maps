@@ -533,7 +533,7 @@ jobs:
   # Stage 3: Collect all built MWMs, compute countries.json (sizes + BLAKE3 hashes)
   # and available_maps.json, and publish a single unified GitHub Release.
   publish:
-    needs: [prepare-features, build-mwm]
+    needs: [ prepare-features, build-mwm ]
     runs-on: ubuntu-24.04
     timeout-minutes: 60
     env:
