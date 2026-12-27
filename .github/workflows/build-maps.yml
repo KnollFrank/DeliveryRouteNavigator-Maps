@@ -26,6 +26,10 @@ on:
         description: "How many recent maps-* releases to keep on GitHub"
         required: true
         default: "2"
+      features_threads:
+        description: "Threads for StageFeatures (2 is safe for Germany/DACH on 16 GB RAM; 0 = all CPUs)"
+        required: true
+        default: "2"
 
 permissions:
   contents: write
@@ -37,18 +41,19 @@ env:
   SDK_REPO: ${{ inputs.sdk_repo || 'KnollFrank/DeliveryRouteNavigator-SDK' }}
   SDK_REF: ${{ inputs.sdk_ref || 'feature/sdk-extensions' }}
   KEEP_RELEASES: ${{ inputs.keep_releases || '2' }}
+  FEATURES_THREADS: ${{ inputs.features_threads || '2' }}
 
 jobs:
   # Stage 1: Download the shared planet PBF once, run Preprocess + Features for ALL
   # target regions together so cross_mwm border transitions are 100% consistent across
-  # neighboring MWMs, then upload the compact intermediate data for parallel MWM builds.
+  # neighboring MWMs, then shard intermediate data into <= 8 artifacts (< 10 GB each).
   prepare-features:
     runs-on: ubuntu-24.04
     timeout-minutes: 360
     outputs:
       build_name: ${{ steps.discover.outputs.build_name }}
       version: ${{ steps.discover.outputs.version }}
-      countries_json: ${{ steps.discover.outputs.countries_json }}
+      matrix_json: ${{ steps.discover.outputs.matrix_json }}
     steps:
       - name: Free disk space on runner
         run: |
@@ -135,7 +140,7 @@ jobs:
 
           [Generator tool]
           USER_RESOURCE_PATH: ${{ github.workspace }}/sdk/data
-          THREADS_COUNT_FEATURES_STAGE: 0
+          THREADS_COUNT_FEATURES_STAGE: ${FEATURES_THREADS}
 
           [Osm tools]
           OSM_TOOLS_PATH: ${{ github.workspace }}/generator-tools/osmctools
@@ -176,8 +181,9 @@ jobs:
             echo "===== TAIL OF $log ====="
             tail -n 200 "$log"
           done
+          dmesg -T 2>/dev/null | grep -iE 'oom|killed process' | tail -n 20 || true
 
-      - name: Discover generated regions & strip unneeded caches before upload
+      - name: Discover generated regions, strip caches, and shard intermediate data
         id: discover
         run: |
           python3 - <<'PY'
@@ -188,6 +194,7 @@ jobs:
           import sys
           from pathlib import Path
 
+          NUM_SHARDS = 8
           workspace = Path(os.environ["GITHUB_WORKSPACE"])
           maps_build = workspace / "maps_build"
           build_dirs = sorted(p for p in maps_build.iterdir() if p.is_dir())
@@ -199,22 +206,29 @@ jobs:
           date_part = build_name.split("-", maxsplit=1)[0]
           version = datetime.datetime.strptime(date_part, "%Y_%m_%d__%H_%M_%S").strftime("%y%m%d")
 
-          tmp_dir = build_dir / "intermediate_data" / "tmp"
+          inter_dir = build_dir / "intermediate_data"
+          tmp_dir = inter_dir / "tmp"
+          cross_dir = inter_dir / "cross_mwm_osm_ways"
           world_ids = {"World", "WorldCoasts"}
-          countries = sorted(
-              name
-              for p in tmp_dir.glob("*.mwm.tmp")
-              if p.is_file()
-              and (name := p.name[:-len(".mwm.tmp")]) not in world_ids
-          )
-          if not countries:
+
+          country_files = []
+          for p in tmp_dir.glob("*.mwm.tmp"):
+              if not p.is_file():
+                  continue
+              name = p.name[:-len(".mwm.tmp")]
+              if name in world_ids:
+                  p.unlink()
+                  continue
+              country_files.append((name, p.stat().st_size))
+
+          if not country_files:
               sys.exit(f"ERROR: No .mwm.tmp files found in {tmp_dir}")
 
           # Remove large files not needed by StageMwm and symlinks recreated by Env.setup_borders()
           for target in [
               build_dir / "planet.o5m",
               build_dir / "planet.o5m.md5",
-              build_dir / "intermediate_data" / "borders",
+              inter_dir / "borders",
               build_dir / "draft",
               build_dir / "logs",
               build_dir / "lock.lock",
@@ -226,39 +240,156 @@ jobs:
               elif target.is_dir():
                   shutil.rmtree(target)
 
+          for world_id in world_ids:
+              wc = cross_dir / world_id
+              if wc.exists():
+                  wc.unlink()
+
+          # Greedy size-balanced bin packing of per-region files across NUM_SHARDS shards
+          shards_root = workspace / "shards"
+          if shards_root.exists():
+              shutil.rmtree(shards_root)
+          shard_sizes = [0] * NUM_SHARDS
+          shard_counts = [0] * NUM_SHARDS
+          country_to_shard = {}
+
+          for name, size in sorted(country_files, key=lambda x: (-x[1], x[0])):
+              shard_idx = min(range(NUM_SHARDS), key=lambda i: shard_sizes[i])
+              shard_dir = shards_root / f"shard_{shard_idx}"
+              dst_tmp = shard_dir / "intermediate_data" / "tmp"
+              dst_tmp.mkdir(parents=True, exist_ok=True)
+              shutil.move(str(tmp_dir / f"{name}.mwm.tmp"), str(dst_tmp / f"{name}.mwm.tmp"))
+
+              src_cross = cross_dir / name
+              if src_cross.is_file():
+                  dst_cross = shard_dir / "intermediate_data" / "cross_mwm_osm_ways"
+                  dst_cross.mkdir(parents=True, exist_ok=True)
+                  shutil.move(str(src_cross), str(dst_cross / name))
+
+              shard_sizes[shard_idx] += size
+              shard_counts[shard_idx] += 1
+              country_to_shard[name] = shard_idx
+
+          # Clean now-empty per-country directories so features-shared contains only shared data
+          for d in (tmp_dir, cross_dir):
+              if d.is_dir() and not any(d.iterdir()):
+                  d.rmdir()
+
+          matrix_entries = [
+              {"country": name, "shard": country_to_shard[name]}
+              for name in sorted(country_to_shard)
+          ]
+
           print(f"Build name: {build_name}")
           print(f"Version:    {version}")
-          print(f"Regions ({len(countries)}): {countries}")
+          print(f"Regions ({len(matrix_entries)}):")
+          for idx in range(NUM_SHARDS):
+              if shard_counts[idx] > 0:
+                  print(f"  shard_{idx}: {shard_counts[idx]} region(s), {shard_sizes[idx] / (1024 * 1024):.1f} MiB")
 
           with open(os.environ["GITHUB_OUTPUT"], "a", encoding="utf-8") as out:
               out.write(f"build_name={build_name}\n")
               out.write(f"version={version}\n")
-              out.write(f"countries_json={json.dumps(countries)}\n")
+              out.write(f"matrix_json={json.dumps(matrix_entries)}\n")
           PY
           du -sh "${{ github.workspace }}/maps_build/${{ steps.discover.outputs.build_name }}"
+          du -sh "${{ github.workspace }}/shards/"shard_* 2>/dev/null || true
 
-      - name: Upload intermediate feature data for parallel MWM jobs
+      - name: Upload shared intermediate data
         uses: actions/upload-artifact@v4
         with:
-          name: features-intermediate
+          name: features-shared
           path: maps_build/${{ steps.discover.outputs.build_name }}
+          retention-days: 1
+          compression-level: 1
+
+      - name: Upload region shard 0
+        uses: actions/upload-artifact@v4
+        with:
+          name: features-shard-0
+          path: shards/shard_0
+          if-no-files-found: ignore
+          retention-days: 1
+          compression-level: 1
+
+      - name: Upload region shard 1
+        uses: actions/upload-artifact@v4
+        with:
+          name: features-shard-1
+          path: shards/shard_1
+          if-no-files-found: ignore
+          retention-days: 1
+          compression-level: 1
+
+      - name: Upload region shard 2
+        uses: actions/upload-artifact@v4
+        with:
+          name: features-shard-2
+          path: shards/shard_2
+          if-no-files-found: ignore
+          retention-days: 1
+          compression-level: 1
+
+      - name: Upload region shard 3
+        uses: actions/upload-artifact@v4
+        with:
+          name: features-shard-3
+          path: shards/shard_3
+          if-no-files-found: ignore
+          retention-days: 1
+          compression-level: 1
+
+      - name: Upload region shard 4
+        uses: actions/upload-artifact@v4
+        with:
+          name: features-shard-4
+          path: shards/shard_4
+          if-no-files-found: ignore
+          retention-days: 1
+          compression-level: 1
+
+      - name: Upload region shard 5
+        uses: actions/upload-artifact@v4
+        with:
+          name: features-shard-5
+          path: shards/shard_5
+          if-no-files-found: ignore
+          retention-days: 1
+          compression-level: 1
+
+      - name: Upload region shard 6
+        uses: actions/upload-artifact@v4
+        with:
+          name: features-shard-6
+          path: shards/shard_6
+          if-no-files-found: ignore
+          retention-days: 1
+          compression-level: 1
+
+      - name: Upload region shard 7
+        uses: actions/upload-artifact@v4
+        with:
+          name: features-shard-7
+          path: shards/shard_7
+          if-no-files-found: ignore
           retention-days: 1
           compression-level: 1
 
   # Stage 2: Build each region's MWM (Index + Routing + Cross-MWM) on its own dedicated
   # runner in parallel — full 16 GB RAM, 4 vCPUs, and its own 6-hour timeout per region.
   build-mwm:
+    name: Build MWM (${{ matrix.item.country }})
     needs: prepare-features
     runs-on: ubuntu-24.04
     timeout-minutes: 360
     strategy:
       fail-fast: false
       matrix:
-        country: ${{ fromJSON(needs.prepare-features.outputs.countries_json) }}
+        item: ${{ fromJSON(needs.prepare-features.outputs.matrix_json) }}
     env:
       BUILD_NAME: ${{ needs.prepare-features.outputs.build_name }}
       VERSION: ${{ needs.prepare-features.outputs.version }}
-      COUNTRY: ${{ matrix.country }}
+      COUNTRY: ${{ matrix.item.country }}
     steps:
       - name: Free disk space on runner
         run: |
@@ -307,10 +438,16 @@ jobs:
           python3 -m pip install --upgrade pip
           python3 -m pip install -r sdk/tools/python/maps_generator/requirements.txt
 
-      - name: Download intermediate feature data
+      - name: Download shared intermediate data
         uses: actions/download-artifact@v4
         with:
-          name: features-intermediate
+          name: features-shared
+          path: maps_build/${{ needs.prepare-features.outputs.build_name }}
+
+      - name: Download region shard ${{ matrix.item.shard }}
+        uses: actions/download-artifact@v4
+        with:
+          name: features-shard-${{ matrix.item.shard }}
           path: maps_build/${{ needs.prepare-features.outputs.build_name }}
 
       - name: Prune other regions' .mwm.tmp files and prepare artifact slug
@@ -363,7 +500,7 @@ jobs:
           STATS_TYPES_CONFIG: ${{ github.workspace }}/sdk/tools/python/maps_generator/var/etc/stats_types_config.txt
           EOF
 
-      - name: Generate MWM for ${{ matrix.country }}
+      - name: Generate MWM for ${{ matrix.item.country }}
         working-directory: sdk/tools/python
         run: |
           printf '%s\n' "${COUNTRY}" > "${{ github.workspace }}/country.txt"
@@ -389,7 +526,7 @@ jobs:
         uses: actions/upload-artifact@v4
         with:
           name: mwm-${{ steps.meta.outputs.slug }}
-          path: maps_build/${{ needs.prepare-features.outputs.build_name }}/${{ needs.prepare-features.outputs.version }}/${{ matrix.country }}.mwm
+          path: maps_build/${{ needs.prepare-features.outputs.build_name }}/${{ needs.prepare-features.outputs.version }}/${{ matrix.item.country }}.mwm
           retention-days: 1
           compression-level: 1
 
