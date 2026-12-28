@@ -27,9 +27,9 @@ on:
         required: true
         default: "2"
       features_threads:
-        description: "Threads for StageFeatures (2 is safe for Germany/DACH on 16 GB RAM; 0 = all CPUs)"
+        description: "Threads for StageFeatures (4 = all vCPUs on ubuntu-24.04; safe with mmap node storage)"
         required: true
-        default: "2"
+        default: "4"
 
 permissions:
   contents: write
@@ -41,7 +41,7 @@ env:
   SDK_REPO: ${{ inputs.sdk_repo || 'KnollFrank/DeliveryRouteNavigator-SDK' }}
   SDK_REF: ${{ inputs.sdk_ref || 'feature/sdk-extensions' }}
   KEEP_RELEASES: ${{ inputs.keep_releases || '2' }}
-  FEATURES_THREADS: ${{ inputs.features_threads || '2' }}
+  FEATURES_THREADS: ${{ inputs.features_threads || '4' }}
 
 jobs:
   # Stage 1: Download the shared planet PBF once, run Preprocess + Features for ALL
@@ -310,8 +310,9 @@ jobs:
         with:
           name: features-shared
           path: maps_build/${{ steps.discover.outputs.build_name }}
-          retention-days: 1
+          retention-days: 2
           compression-level: 1
+          overwrite: true
 
       - name: Upload region shard 0
         uses: actions/upload-artifact@v4
@@ -319,8 +320,9 @@ jobs:
           name: features-shard-0
           path: shards/shard_0
           if-no-files-found: ignore
-          retention-days: 1
+          retention-days: 2
           compression-level: 1
+          overwrite: true
 
       - name: Upload region shard 1
         uses: actions/upload-artifact@v4
@@ -328,8 +330,9 @@ jobs:
           name: features-shard-1
           path: shards/shard_1
           if-no-files-found: ignore
-          retention-days: 1
+          retention-days: 2
           compression-level: 1
+          overwrite: true
 
       - name: Upload region shard 2
         uses: actions/upload-artifact@v4
@@ -337,8 +340,9 @@ jobs:
           name: features-shard-2
           path: shards/shard_2
           if-no-files-found: ignore
-          retention-days: 1
+          retention-days: 2
           compression-level: 1
+          overwrite: true
 
       - name: Upload region shard 3
         uses: actions/upload-artifact@v4
@@ -346,8 +350,9 @@ jobs:
           name: features-shard-3
           path: shards/shard_3
           if-no-files-found: ignore
-          retention-days: 1
+          retention-days: 2
           compression-level: 1
+          overwrite: true
 
       - name: Upload region shard 4
         uses: actions/upload-artifact@v4
@@ -355,8 +360,9 @@ jobs:
           name: features-shard-4
           path: shards/shard_4
           if-no-files-found: ignore
-          retention-days: 1
+          retention-days: 2
           compression-level: 1
+          overwrite: true
 
       - name: Upload region shard 5
         uses: actions/upload-artifact@v4
@@ -364,8 +370,9 @@ jobs:
           name: features-shard-5
           path: shards/shard_5
           if-no-files-found: ignore
-          retention-days: 1
+          retention-days: 2
           compression-level: 1
+          overwrite: true
 
       - name: Upload region shard 6
         uses: actions/upload-artifact@v4
@@ -373,8 +380,9 @@ jobs:
           name: features-shard-6
           path: shards/shard_6
           if-no-files-found: ignore
-          retention-days: 1
+          retention-days: 2
           compression-level: 1
+          overwrite: true
 
       - name: Upload region shard 7
         uses: actions/upload-artifact@v4
@@ -382,8 +390,9 @@ jobs:
           name: features-shard-7
           path: shards/shard_7
           if-no-files-found: ignore
-          retention-days: 1
+          retention-days: 2
           compression-level: 1
+          overwrite: true
 
   # Stage 2: Build each region's MWM (Index + Routing + Cross-MWM) on its own dedicated
   # runner in parallel — full 16 GB RAM, 4 vCPUs, and its own 6-hour timeout per region.
@@ -394,6 +403,7 @@ jobs:
     timeout-minutes: 360
     strategy:
       fail-fast: false
+      max-parallel: 10
       matrix:
         item: ${{ fromJSON(needs.prepare-features.outputs.matrix_json) }}
     env:
@@ -513,6 +523,16 @@ jobs:
       - name: Generate MWM for ${{ matrix.item.country }}
         working-directory: sdk/tools/python
         run: |
+          (
+            while sleep 60; do
+              MEM="$(free -m | awk '/^Mem:/ {printf "RAM used=%dM avail=%dM", $3, $7}')"
+              DISK="$(df -h / | awk 'NR==2 {printf "Disk used=%s avail=%s (%s)", $3, $4, $5}')"
+              echo "[monitor $(date -u +%H:%M:%S)] ${MEM} | ${DISK}"
+            done
+          ) &
+          MON_PID=$!
+          trap 'pkill -P "${MON_PID}" 2>/dev/null || true; kill "${MON_PID}" 2>/dev/null || true' EXIT
+
           printf '%s\n' "${COUNTRY}" > "${{ github.workspace }}/country.txt"
           python3 -m maps_generator \
             --continue="${BUILD_NAME}" \
@@ -537,8 +557,9 @@ jobs:
         with:
           name: mwm-${{ steps.meta.outputs.slug }}
           path: maps_build/${{ needs.prepare-features.outputs.build_name }}/${{ needs.prepare-features.outputs.version }}/${{ matrix.item.country }}.mwm
-          retention-days: 1
+          retention-days: 2
           compression-level: 1
+          overwrite: true
 
   # Stage 3: Collect all built MWMs, compute countries.json (sizes + BLAKE3 hashes)
   # and available_maps.json, and publish a single unified GitHub Release.
